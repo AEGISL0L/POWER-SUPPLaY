@@ -1,3 +1,4 @@
 *.o
 powersupplay-mitigationd
 .github/workflows/
+2020-516.md
