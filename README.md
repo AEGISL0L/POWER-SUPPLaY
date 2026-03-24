@@ -1,6 +1,6 @@
-# POWER-SUPPLaY Mitigation Service
+# POWER-SUPPLaY Mitigation Daemon
 
-Servicio de mitigacion para el ataque de canal encubierto acustico **POWER-SUPPLaY**, descubierto por Mordechai Guri en la Universidad Ben-Gurion del Negev (2020).
+Daemon de mitigacion para el ataque de canal encubierto acustico **POWER-SUPPLaY**, descubierto por Mordechai Guri en la Universidad Ben-Gurion del Negev (2020).
 
 ---
 
@@ -8,17 +8,18 @@ Servicio de mitigacion para el ataque de canal encubierto acustico **POWER-SUPPL
 
 - [Descripcion del ataque](#descripcion-del-ataque)
 - [Como funciona el ataque](#como-funciona-el-ataque)
+- [Arquitectura del daemon](#arquitectura-del-daemon)
+- [Tres modos de deteccion](#tres-modos-de-deteccion)
 - [Estrategias de mitigacion](#estrategias-de-mitigacion)
-  - [Mitigacion 1: Endurecimiento de pstate](#mitigacion-1-endurecimiento-de-pstate)
-  - [Mitigacion 2: Inyeccion de ruido en CPU](#mitigacion-2-inyeccion-de-ruido-en-cpu)
-  - [Mitigacion 3: Detector de oscilaciones + kill](#mitigacion-3-detector-de-oscilaciones--kill)
 - [Estructura del proyecto](#estructura-del-proyecto)
 - [Requisitos](#requisitos)
+- [Compilacion](#compilacion)
 - [Instalacion](#instalacion)
 - [Uso](#uso)
-- [Configuracion de parametros](#configuracion-de-parametros)
 - [Logs y monitoreo](#logs-y-monitoreo)
+- [Degradacion graceful](#degradacion-graceful)
 - [Hardening del servicio systemd](#hardening-del-servicio-systemd)
+- [Mejoras sobre bash v2](#mejoras-sobre-bash-v2)
 - [Limitaciones](#limitaciones)
 - [Referencias](#referencias)
 
@@ -33,7 +34,7 @@ El ataque fue publicado en el paper:
 > Guri, M. (2020). *"POWER-SUPPLaY: Leaking Data from Air-Gapped Systems by Turning the Power-Supply Into a Speaker"*
 > https://eprint.iacr.org/2020/516.pdf
 
-A diferencia de otros ataques acusticos que usan bocinas o ventiladores, POWER-SUPPLaY explota los condensadores ceramicos dentro de la fuente de poder, que producen vibraciones audibles (efecto piezoeléctrico) cuando la frecuencia de conmutacion del regulador cambia en respuesta a variaciones de carga.
+A diferencia de otros ataques acusticos que usan bocinas o ventiladores, POWER-SUPPLaY explota los condensadores ceramicos dentro de la fuente de poder, que producen vibraciones audibles (efecto piezoelectrico) cuando la frecuencia de conmutacion del regulador cambia en respuesta a variaciones de carga.
 
 ## Como funciona el ataque
 
@@ -48,7 +49,7 @@ Malware en CPU  -->  Oscila carga del CPU  -->  Modula frecuencia de conmutacion
        |                                                     |
        v                                                     v
   Datos codificados                              Receptor cercano (smartphone,
-  usando OOK/FSK                                 microfono) decodifica datos
+  usando OOK/FSK/OFDM                           microfono) decodifica datos
 ```
 
 ### Detalles tecnicos del canal encubierto
@@ -56,105 +57,83 @@ Malware en CPU  -->  Oscila carga del CPU  -->  Modula frecuencia de conmutacion
 | Parametro | Valor |
 |---|---|
 | **Rango de frecuencia** | 0 - 24 kHz (incluye ultrasonico) |
-| **Modulacion** | OOK (On-Off Keying) / FSK (Frequency-Shift Keying) |
+| **Modulacion** | OOK / FSK / OFDM (un sub-carrier por core) |
 | **Tasa de transferencia** | Hasta 50 bit/s |
 | **Distancia efectiva** | Hasta 5 metros (depende del PSU y ruido ambiental) |
 | **Componente explotado** | Condensadores ceramicos MLCC del PSU |
 | **Mecanismo fisico** | Efecto piezoelectrico inverso en condensadores |
 
-### Fases del ataque
+---
 
-1. **Infeccion**: El malware se instala en el sistema air-gapped (via USB, supply chain, insider, etc.)
-2. **Codificacion**: El malware codifica los datos a exfiltrar en un patron binario (OOK o FSK)
-3. **Modulacion**: Para cada bit, el malware alterna la carga del CPU entre alta y baja, generando oscilaciones de corriente
-4. **Emision acustica**: Las oscilaciones de corriente provocan variaciones en la frecuencia de conmutacion del PSU, causando vibraciones en los condensadores
-5. **Recepcion**: Un dispositivo cercano (smartphone comprometido, microfono oculto) captura la senal acustica
-6. **Decodificacion**: El receptor aplica FFT/filtros y decodifica los bits originales
+## Arquitectura del daemon
+
+```
+main()
+  ├── harden_cpu_frequency()       // una vez al inicio (sysfs writes)
+  ├── noise_injector_start()       // N threads (1 por core, pinned)
+  ├── rapl_monitor_start()         // 1 thread: RAPL + HW perf counters
+  └── process_detector_run()       // thread principal: escaneo /proc + kill
+```
+
+El daemon esta implementado en C y usa directamente las APIs del kernel Linux:
+- `perf_event_open()` para RAPL energy y hardware performance counters
+- `pthread_setaffinity_np()` para pinning de threads a cores
+- `/dev/urandom` para CSPRNG
+- `clock_gettime(CLOCK_MONOTONIC)` para timing preciso
+
+---
+
+## Tres modos de deteccion
+
+### Modo A — RAPL Energy (primario)
+
+- `perf_event_open()` lee energy-pkg cada 1ms (1 kHz)
+- Buffer circular de 2000 deltas de energia (ventana 2s)
+- Goertzel scan sobre 25 bins (20-480 Hz) para detectar periodicidad
+- Umbral: peak-to-mean ratio > 4.0 = anomalia
+- Fundamento: la modulacion kHz del ataque crea aliasing periodico al muestrear a 1 kHz
+
+### Modo B — Hardware Performance Counters (complementario)
+
+- `perf_event_open()` para CPU_CYCLES e INSTRUCTIONS per-core
+- Calcula IPC (instructions/cycle) cada 50ms por core
+- Ataque: IPC estable (~1.0-2.0, varianza < 0.01) en todos los cores
+- Workloads normales: IPC variable (cache misses, I/O, branches)
+
+### Modo C — Heuristicas de proceso (mejorado del bash v2)
+
+- Escaneo `/proc/<pid>/stat` cada 50ms
+- CPU sostenido 35-65%, varianza baja, threads >= nproc, pocos context switches voluntarios
+- Cuando Modo A o B detectan anomalia: umbrales se relajan (20-80%, threads >= 2)
+- 3 ventanas consecutivas confirmadas → `kill -9`
+
+**Interaccion**: A y B detectan anomalia a nivel sistema; C identifica y mata el proceso responsable. C puede actuar independientemente si A/B no estan disponibles.
 
 ---
 
 ## Estrategias de mitigacion
 
-El script implementa **tres capas de defensa** complementarias, ordenadas por efectividad:
+### Mitigacion 1: Fijacion de frecuencia del CPU
 
-### Mitigacion 1: Endurecimiento de pstate
+Reduce el rango dinamico de frecuencia/voltaje del CPU para minimizar la amplitud de las oscilaciones de corriente que el atacante puede generar en el PSU.
 
-**Funcion**: `harden_pstate()`
-
-Modifica los parametros del driver `intel_pstate` del kernel para reducir la amplitud de las oscilaciones de corriente disponibles para el atacante.
-
-**Acciones**:
-- Eleva `min_perf_pct` a **40%** (el CPU nunca baja de 40% de rendimiento)
+**Estrategia A: intel_pstate**
+- Fija `min_perf_pct` a **85%** y `max_perf_pct` a **90%** (banda de solo 5%)
 - Deshabilita **Turbo Boost** (`no_turbo=1`)
 
-**Efecto**: Al mantener el CPU en un rango de rendimiento mas estrecho, la diferencia de corriente entre los estados "alto" y "bajo" que el malware puede generar se reduce significativamente. Esto degrada la relacion senal-ruido (SNR) del canal encubierto.
+**Estrategia B: cpufreq governor (fallback para AMD, acpi-cpufreq, etc.)**
+- Establece governor `powersave` en todos los cores
+- Fija `scaling_max_freq = scaling_min_freq` para bloquear la frecuencia completamente
 
-**Ruta sysfs**:
-```
-/sys/devices/system/cpu/intel_pstate/min_perf_pct  -->  40
-/sys/devices/system/cpu/intel_pstate/no_turbo      -->  1
-```
+### Mitigacion 2: Inyeccion de ruido en CPU (por core)
 
-**Limitacion**: No impide la codificacion por completo; solo reduce la amplitud de la senal.
+Ejecuta rafagas aleatorias de carga CPU **en cada core del sistema** usando threads POSIX pinneados con `pthread_setaffinity_np()`. Cada thread genera:
+- **Rafaga de trabajo**: busy-loop aritmetico durante ~1-20 ms (aleatorio via `/dev/urandom`)
+- **Pausa**: sleep de 5-50 ms (aleatorio, timing via `clock_gettime`)
 
----
+### Mitigacion 3: Deteccion triple + kill
 
-### Mitigacion 2: Inyeccion de ruido en CPU
-
-**Funcion**: `cpu_noise_injector()`
-
-Ejecuta rafagas aleatorias de carga CPU en segundo plano para corromper la senal acustica del PSU.
-
-**Comportamiento**:
-- **Rafaga de trabajo**: spin activo durante 10-80 ms (aleatorio)
-- **Pausa**: sleep de 50-400 ms (aleatorio)
-- **Consumo promedio**: ~5% CPU
-
-**Efecto**: El receptor del atacante necesita una senal periodica limpia para decodificar los bits. La interferencia aleatoria eleva el piso de ruido, haciendo que el canal encubierto sea poco fiable. Es analogo al *traffic padding* que se usa contra ataques de analisis de trafico en redes.
-
-**Diagrama de la inyeccion**:
-```
-CPU %
-100|    ██             ██                    ██
- 80|    ██    ██       ██                    ██   ██
- 60|    ██    ██       ██        ██          ██   ██
- 40|    ██    ██       ██        ██          ██   ██
- 20|____██____██_______██________██__________██___██____
-    t=0     0.2s     0.5s      0.8s        1.2s  1.4s
-         [rafaga] [pausa] [rafaga] [pausa] [rafaga]
-         aleatorio        aleatorio        aleatorio
-```
-
----
-
-### Mitigacion 3: Detector de oscilaciones + kill
-
-**Funciones**: `sample_cpu_ticks()` y `detect_and_kill()`
-
-Monitorea activamente todos los procesos del sistema buscando patrones de oscilacion de CPU compatibles con codificacion OOK/FSK.
-
-**Algoritmo de deteccion**:
-
-1. Cada **100 ms** (`SAMPLE_INTERVAL`), lee `/proc/<pid>/stat` de cada proceso
-2. Calcula el porcentaje de uso de CPU por proceso (campos `utime` + `stime`)
-3. En una ventana deslizante de **2 segundos** (`WINDOW_SAMPLES=20`), cuenta cuantas veces el uso de CPU cruza el umbral del **50%**
-4. Si los cruces superan el umbral (`OSCILLATION_THRESHOLD=8`), marca una deteccion
-5. Si se confirma la deteccion durante **3 ventanas consecutivas** (`CONFIRM_WINDOWS=3`), termina el proceso con `kill -9`
-
-**Diagrama del algoritmo de deteccion**:
-```
-CPU % del proceso sospechoso:
-
-100|  █   █   █   █   █   █   █   █   █   █
- 50|--+---+---+---+---+---+---+---+---+---+--- umbral
-  0|█   █   █   █   █   █   █   █   █   █
-   |<------------- ventana 2s ------------->|
-   cruces del umbral: 18  -->  >= 8  -->  DETECCION
-
-   [ventana 1: DETECT] [ventana 2: DETECT] [ventana 3: DETECT] --> KILL -9
-```
-
-**Reduccion de falsos positivos**: El sistema de confirmacion de 3 ventanas consecutivas evita terminar procesos que tienen picos de CPU legitimos pero no sostenidos. Si el patron se rompe en cualquier ventana, el contador de confirmacion se reinicia a 0.
+Los tres modos de deteccion (A, B, C) operan en conjunto. Las detecciones alimentan un contador de confirmacion por proceso. Despues de 3 ventanas consecutivas con patron confirmado, el proceso se termina con `kill -9`.
 
 ---
 
@@ -162,71 +141,92 @@ CPU % del proceso sospechoso:
 
 ```
 power-supplay/
-├── powersupplay-mitigation.sh        # Script principal de mitigacion
-├── powersupplay-mitigation.service   # Unit file de systemd
-└── README.md                         # Este archivo
+├── src/
+│   ├── main.c              # Entry point, signal handling, orquestacion
+│   ├── cpu_hardening.c/h   # Fijacion de frecuencia (intel_pstate + cpufreq)
+│   ├── noise_injector.c/h  # Inyeccion de ruido per-core (pthread + urandom)
+│   ├── rapl_monitor.c/h    # RAPL energy + HW perf counters (perf_event_open)
+│   ├── process_detector.c/h # Escaneo /proc, heuristicas, kill
+│   ├── goertzel.c/h        # Analisis espectral single-bin DFT
+│   └── logging.c/h         # Logging thread-safe a doble archivo
+├── Makefile                 # gcc, -lpthread -lm
+├── .github/workflows/
+│   └── build.yml            # Build + release en tags v*
+├── powersupplay-mitigation.service  # Unit file de systemd
+├── powersupplay-mitigation.sh       # Script bash legacy (v2)
+└── README.md
 ```
-
-| Archivo | Descripcion |
-|---|---|
-| `powersupplay-mitigation.sh` | Script Bash que implementa las tres capas de mitigacion. Se ejecuta como daemon a traves de systemd. |
-| `powersupplay-mitigation.service` | Archivo de unidad systemd que define como se ejecuta, reinicia y asegura el servicio. |
 
 ---
 
 ## Requisitos
 
 ### Sistema operativo
-- Linux con systemd
-- Kernel con soporte para `/proc/<pid>/stat`
+- Linux con systemd (cualquier distribucion: Ubuntu, openSUSE, Fedora, Arch, etc.)
+- Kernel >= 4.3 con soporte para `/proc/<pid>/stat`
 
 ### Hardware
-- CPU Intel con driver `intel_pstate` (para la mitigacion de pstate)
-  - Si `intel_pstate` no esta disponible, el script registra un WARNING y continua con las otras dos mitigaciones
+- CPU Intel con driver `intel_pstate` (para fijacion via pstate)
+- **O** cualquier CPU con soporte `cpufreq` (AMD, acpi-cpufreq, etc.)
+- Para Modo A: soporte RAPL en el kernel (`/sys/bus/event_source/devices/power/`)
+- Para Modo B: hardware performance counters (disponible en la mayoria de CPUs x86)
 
-### Software
-- Bash 4.0+ (requiere arrays asociativos `declare -A`)
-- Utilidades estandar: `nproc`, `awk`, `date`, `tee`, `tr`, `cut`
+### Compilacion
+- `gcc` (o cualquier compilador C11)
+- `make`
+- `libpthread` y `libm` (incluidos en glibc)
 
 ### Permisos
-- **Root** (necesario para escribir en `/sys/devices/system/cpu/intel_pstate/` y para `kill -9` de procesos arbitrarios)
+- **Root** o capabilities `CAP_PERFMON`, `CAP_SYS_PTRACE`, `CAP_KILL`
+- Si `perf_event_paranoid > 1`, Modos A y B se deshabilitan (graceful degradation)
+
+---
+
+## Compilacion
+
+```bash
+# Compilar
+make
+
+# Compilar y verificar
+make clean && make
+```
+
+El binario resultante es `powersupplay-mitigationd`.
 
 ---
 
 ## Instalacion
 
-### 1. Copiar el script al sistema
+### 1. Compilar e instalar
 
 ```bash
-sudo cp powersupplay-mitigation.sh /usr/local/bin/powersupplay-mitigation.sh
-sudo chmod +x /usr/local/bin/powersupplay-mitigation.sh
+make
+sudo make install
 ```
 
-### 2. Instalar el unit file de systemd
+Esto copia el binario a `/usr/local/bin/` y el service file a `/etc/systemd/system/`.
+
+### 2. Habilitar e iniciar el servicio
 
 ```bash
-sudo cp powersupplay-mitigation.service /etc/systemd/system/
 sudo systemctl daemon-reload
-```
-
-### 3. Habilitar e iniciar el servicio
-
-```bash
 sudo systemctl enable powersupplay-mitigation.service
 sudo systemctl start powersupplay-mitigation.service
 ```
 
-### 4. Verificar que esta corriendo
+### 3. Verificar que esta corriendo
 
 ```bash
 sudo systemctl status powersupplay-mitigation.service
 ```
 
-Salida esperada:
-```
-● powersupplay-mitigation.service - POWER-SUPPLaY Mitigation (Ben-Gurion 2020)
-     Loaded: loaded (/etc/systemd/system/powersupplay-mitigation.service; enabled; ...)
-     Active: active (running) since ...
+### Desinstalacion
+
+```bash
+sudo systemctl stop powersupplay-mitigation.service
+sudo systemctl disable powersupplay-mitigation.service
+sudo make uninstall
 ```
 
 ---
@@ -239,19 +239,13 @@ Salida esperada:
 # Ver estado del servicio
 sudo systemctl status powersupplay-mitigation.service
 
-# Iniciar el servicio
+# Iniciar / detener / reiniciar
 sudo systemctl start powersupplay-mitigation.service
-
-# Detener el servicio
 sudo systemctl stop powersupplay-mitigation.service
-
-# Reiniciar el servicio
 sudo systemctl restart powersupplay-mitigation.service
 
-# Habilitar inicio automatico en boot
+# Habilitar / deshabilitar inicio automatico
 sudo systemctl enable powersupplay-mitigation.service
-
-# Deshabilitar inicio automatico
 sudo systemctl disable powersupplay-mitigation.service
 ```
 
@@ -261,119 +255,97 @@ sudo systemctl disable powersupplay-mitigation.service
 # Log del servicio via journald
 sudo journalctl -u powersupplay-mitigation.service -f
 
-# Log propio del script
+# Log propio del daemon
 sudo tail -f /var/log/powersupplay-mitigation.log
 
-# Log de alertas de seguridad (procesos terminados)
+# Log de alertas de seguridad
 sudo tail -f /var/log/security-monitor.log
-```
-
----
-
-## Configuracion de parametros
-
-Los parametros se definen como variables al inicio del script `powersupplay-mitigation.sh`:
-
-| Variable | Valor por defecto | Descripcion |
-|---|---|---|
-| `SAMPLE_INTERVAL` | `0.1` | Intervalo de muestreo en segundos (100 ms) |
-| `WINDOW_SAMPLES` | `20` | Muestras por ventana de analisis (20 x 0.1s = 2s) |
-| `OSCILLATION_THRESHOLD` | `8` | Cruces minimos del umbral 50% para considerar oscilacion |
-| `CONFIRM_WINDOWS` | `3` | Ventanas consecutivas con patron antes de ejecutar kill |
-| `LOG` | `/var/log/powersupplay-mitigation.log` | Ruta del archivo de log |
-| `PSTATE` | `/sys/devices/system/cpu/intel_pstate` | Ruta sysfs del driver pstate |
-
-### Ajuste de sensibilidad
-
-**Mas agresivo** (detecta mas rapido, mayor riesgo de falsos positivos):
-```bash
-OSCILLATION_THRESHOLD=6
-CONFIRM_WINDOWS=2
-```
-
-**Mas conservador** (menos falsos positivos, deteccion mas lenta):
-```bash
-OSCILLATION_THRESHOLD=10
-CONFIRM_WINDOWS=5
 ```
 
 ---
 
 ## Logs y monitoreo
 
-El servicio genera registros en dos archivos:
-
 ### `/var/log/powersupplay-mitigation.log`
 
-Log principal del servicio. Registra:
-- Inicio del servicio
-- Estado del endurecimiento pstate
-- Inicio del inyector de ruido
-- Detecciones de patrones sospechosos
-- Procesos terminados
-
-Formato de ejemplo:
+Log principal. Ejemplo:
 ```
-[2026-03-23 20:06:38] POWER-SUPPLaY mitigation starting (pid=1840)
-[2026-03-23 20:06:38] pstate hardened: min_perf_pct 20->40, no_turbo 0->1
-[2026-03-23 20:06:38] CPU noise injector started (target: ~5% avg CPU, random bursts)
-[2026-03-23 20:06:38] CPU noise injector running (pid=1858)
-[2026-03-23 20:06:38] Oscillation detector+kill active (window=20x0.1s, threshold=8, confirm=3)
-[2026-03-23 21:14:02] DETECT: pid=5923 comm=suspicious crossings=12 confirm=1/3
-[2026-03-23 21:14:04] DETECT: pid=5923 comm=suspicious crossings=14 confirm=2/3
-[2026-03-23 21:14:06] DETECT: pid=5923 comm=suspicious crossings=11 confirm=3/3
-[2026-03-23 21:14:06] KILLED: pid=5923 comm=suspicious -- PSU modulation pattern confirmed
+[2026-03-24 10:00:01] INFO: POWER-SUPPLaY mitigation daemon starting (pid=1840, cores=4)
+[2026-03-24 10:00:01] INFO: intel_pstate hardened: min_perf_pct 20->85, max_perf_pct 100->90, no_turbo 0->1
+[2026-03-24 10:00:01] INFO: Mode A: RAPL energy monitoring active (type=14 config=0x1)
+[2026-03-24 10:00:01] INFO: Mode B: IPC monitoring active on 4/4 cores
+[2026-03-24 10:00:01] INFO: Starting per-core CPU noise injectors (4 cores)
+[2026-03-24 11:22:03] WARN: Mode A: spectral anomaly detected (ratio=6.2, peak=120 Hz)
+[2026-03-24 11:22:03] WARN: DETECT: pid=5923 comm=suspicious reason=sustained_midrange(mean=49%,var=12,threads=4) confirm=1/3 [relaxed]
+[2026-03-24 11:22:07] INFO: KILLED: pid=5923 comm=suspicious — sustained_midrange — confirmed
 ```
 
 ### `/var/log/security-monitor.log`
 
-Log de alertas criticas. Solo registra procesos que fueron efectivamente terminados:
+Solo alertas criticas (procesos terminados):
 ```
-[2026-03-23 21:14:06] ALERTA: POWER-SUPPLaY -- KILLED pid=5923 (suspicious)
+[2026-03-24 11:22:07] ALERTA: POWER-SUPPLaY — KILLED pid=5923 (suspicious) reason=sustained_midrange(mean=50%,var=10,threads=4)
 ```
+
+---
+
+## Degradacion graceful
+
+El daemon esta disenado para funcionar incluso cuando los recursos del kernel no estan disponibles:
+
+| Componente fallido | Impacto | Modos activos |
+|---|---|---|
+| RAPL no disponible | Sin Modo A | B + C |
+| perf_event denegado | Sin A ni B | C solo (equivalente a bash v2 mejorado) |
+| intel_pstate ausente | Sin pstate pinning | cpufreq fallback + ruido + deteccion |
+| Todo excepto Modo C | Peor caso | Heuristicas de proceso (nunca inoperante) |
 
 ---
 
 ## Hardening del servicio systemd
 
-El unit file aplica las siguientes directivas de seguridad para proteger el propio servicio de mitigacion:
-
 | Directiva | Valor | Efecto |
 |---|---|---|
-| `NoNewPrivileges` | yes | Impide que el proceso o sus hijos escalen privilegios |
-| `ProtectHome` | yes | Monta `/home`, `/root` y `/run/user` como solo lectura |
-| `PrivateTmp` | yes | Usa un namespace privado para `/tmp` y `/var/tmp` |
-| `ProtectKernelModules` | yes | Impide cargar/descargar modulos del kernel |
-| `ProtectControlGroups` | yes | Monta `/sys/fs/cgroup` como solo lectura |
-| `RestrictRealtime` | yes | Impide el uso de scheduling en tiempo real |
-| `RestrictSUIDSGID` | yes | Impide la creacion de archivos SUID/SGID |
-| `LockPersonality` | yes | Bloquea el cambio de dominio de ejecucion |
-| `ReadWritePaths` | (especificas) | Solo permite escritura en las rutas necesarias |
+| `AmbientCapabilities` | CAP_PERFMON CAP_SYS_PTRACE CAP_KILL | Capabilities minimas necesarias |
+| `NoNewPrivileges` | yes | Impide escalacion de privilegios |
+| `ProtectHome` | yes | `/home`, `/root` como solo lectura |
+| `PrivateTmp` | yes | Namespace privado para `/tmp` |
+| `ProtectKernelModules` | yes | Impide cargar/descargar modulos |
+| `ProtectControlGroups` | yes | `/sys/fs/cgroup` solo lectura |
+| `RestrictRealtime` | yes | Impide scheduling en tiempo real |
+| `RestrictSUIDSGID` | yes | Impide archivos SUID/SGID |
+| `LockPersonality` | yes | Bloquea cambio de dominio de ejecucion |
 
-**Rutas con escritura permitida**:
-- `/sys/devices/system/cpu/intel_pstate` (para ajustar pstate)
-- `/var/log` (para escribir logs)
+---
 
-Ademas, el servicio se configura con:
-- `Restart=always` y `RestartSec=5`: se reinicia automaticamente ante cualquier fallo
-- `User=root`: ejecuta como root (necesario para pstate y kill)
-- `Type=simple`: el proceso principal se mantiene en primer plano
+## Mejoras sobre bash v2
+
+| Aspecto | Bash v2 | C daemon |
+|---------|---------|----------|
+| Muestreo RAPL | No disponible | 1 kHz via `perf_event_open` |
+| Analisis espectral | No | Goertzel en 25 bins cada 2s |
+| IPC monitoring | No | Per-core via HW perf counters |
+| Noise timing | `date +%s%N` (fork por iteracion) | `clock_gettime(CLOCK_MONOTONIC)` (syscall) |
+| PRNG | `$RANDOM` (LCG predecible) | `/dev/urandom` (CSPRNG) |
+| CPU affinity | `taskset` (puede no existir) | `pthread_setaffinity_np()` |
+| Overhead /proc scan | bash string ops + awk | C `read()` + `sscanf()` |
+| Deteccion | 2 modos (cruces + sustained) | 3 modos (RAPL + IPC + heuristicas) |
 
 ---
 
 ## Limitaciones
 
-1. **Solo CPUs Intel con `intel_pstate`**: La mitigacion de endurecimiento pstate no funciona en CPUs AMD o en sistemas que usen el driver `acpi-cpufreq`. Las otras dos mitigaciones (ruido y deteccion) siguen funcionando.
+1. **Impacto en rendimiento**: Fijar la frecuencia del CPU a una banda estrecha reduce el rendimiento pico. Los inyectores de ruido per-core consumen CPU adicional.
 
-2. **Impacto en rendimiento**: Deshabilitar Turbo Boost y elevar el piso de rendimiento a 40% reduce la eficiencia energetica y el rendimiento pico del sistema. El inyector de ruido consume ~5% de CPU adicional.
+2. **Evasion sofisticada**: Un atacante avanzado podria usar modulaciones de muy baja amplitud, distribuir la codificacion entre multiples procesos no relacionados, o usar spread-spectrum.
 
-3. **Evasion sofisticada**: Un atacante avanzado podria usar modulaciones de baja amplitud o frecuencias fuera del rango de deteccion, o distribuir la codificacion entre multiples procesos para evitar el umbral de cruces.
+3. **Falsos positivos en Modo C**: Cargas de trabajo que mantengan ~50% de CPU estable con muchos threads podrian disparar la deteccion.
 
-4. **Falsos positivos**: Cargas de trabajo legitimamente oscilantes (benchmarks, compilaciones intermitentes, algunos servidores web bajo carga variable) podrian disparar la deteccion. Ajustar `OSCILLATION_THRESHOLD` y `CONFIRM_WINDOWS` segun el entorno.
+4. **RAPL no universal**: Algunos sistemas (VMs, CPUs antiguos, ARM) no exponen RAPL. El daemon degrada a Modo C automaticamente.
 
-5. **Muestreo por proceso**: El detector analiza procesos individuales via `/proc/<pid>/stat`. No detecta ataques coordinados entre multiples procesos que individualmente no superan el umbral.
+5. **perf_event_paranoid**: Si el kernel tiene `perf_event_paranoid >= 2` (default en muchas distros), se necesita `CAP_PERFMON` o ajustar el sysctl. Sin esto, solo Modo C funciona.
 
-6. **Overhead de muestreo**: En sistemas con miles de procesos, el ciclo de muestreo de 100 ms podria tomar mas tiempo del esperado, reduciendo la precision temporal.
+6. **Ataques multi-proceso coordinados**: El detector analiza procesos individuales. Un ataque distribuido entre N procesos independientes podria evadir deteccion.
 
 ---
 
@@ -385,8 +357,14 @@ Ademas, el servicio se configura con:
 - Ben-Gurion University Cyber Security Research Center:
   https://cyber.bgu.ac.il/
 
+- Linux `perf_event_open` man page:
+  https://man7.org/linux/man-pages/man2/perf_event_open.2.html
+
+- Intel RAPL (Running Average Power Limit):
+  https://www.kernel.org/doc/html/latest/power/powercap/powercap.html
+
 - Intel pstate driver documentation:
   https://www.kernel.org/doc/html/latest/admin-guide/pm/intel_pstate.html
 
-- Documentacion de systemd unit files:
-  https://www.freedesktop.org/software/systemd/man/systemd.service.html
+- Linux cpufreq governor documentation:
+  https://www.kernel.org/doc/html/latest/admin-guide/pm/cpufreq.html

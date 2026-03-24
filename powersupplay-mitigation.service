@@ -1,18 +1,21 @@
 [Unit]
-Description=POWER-SUPPLaY Mitigation (Ben-Gurion 2020)
+Description=POWER-SUPPLaY Mitigation Daemon (Ben-Gurion 2020)
 Documentation=https://eprint.iacr.org/2020/516.pdf
 After=multi-user.target
 Wants=multi-user.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/powersupplay-mitigation.sh
+ExecStart=/usr/local/bin/powersupplay-mitigationd
 Restart=always
 RestartSec=5
 
-# Needs access to /sys/devices/system/cpu and /proc
-# Run as root for pstate writes
+# Needs access to /sys/devices/system/cpu (pstate + cpufreq) and /proc
+# Run as root for pstate/cpufreq writes and kill of arbitrary processes
 User=root
+
+# Capabilities for perf_event_open, ptrace (proc reading), and kill
+AmbientCapabilities=CAP_PERFMON CAP_SYS_PTRACE CAP_KILL
 
 # Harden the service itself
 NoNewPrivileges=yes
@@ -24,8 +27,8 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 
-# Allow only the sysfs paths needed
-ReadWritePaths=/sys/devices/system/cpu/intel_pstate
+# Allow sysfs paths for both intel_pstate and cpufreq governor control
+ReadWritePaths=/sys/devices/system/cpu
 ReadWritePaths=/var/log
 
 [Install]

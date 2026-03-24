@@ -1,0 +1,50 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential
+
+      - name: Build
+        run: make
+
+      - name: Verify clean rebuild
+        run: make clean && make
+
+      - name: Verify legacy script syntax
+        run: bash -n powersupplay-mitigation.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: powersupplay-mitigationd
+          path: powersupplay-mitigationd
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: powersupplay-mitigationd
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: powersupplay-mitigationd
+          generate_release_notes: true
